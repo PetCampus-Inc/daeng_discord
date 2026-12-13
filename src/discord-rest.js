@@ -35,6 +35,27 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Map with the two discord.js Collection helpers server.js relies on. */
+class Collection extends Map {
+  filter(predicate) {
+    const out = new Collection();
+    for (const [key, value] of this) {
+      if (predicate(value, key, this)) out.set(key, value);
+    }
+    return out;
+  }
+
+  map(fn) {
+    const out = [];
+    for (const [key, value] of this) out.push(fn(value, key, this));
+    return out;
+  }
+
+  first() {
+    return this.values().next().value;
+  }
+}
+
 class DiscordRestClient {
   constructor({ token = process.env.BOT_TOKEN, guildId = process.env.GUILD_ID || "", fetchImpl = fetch, apiBase = DISCORD_API_BASE } = {}) {
     this.token = String(token || "").trim();
@@ -147,7 +168,7 @@ class DiscordRestClient {
     const self = this;
     return {
       get cache() {
-        const map = new Map();
+        const map = new Collection();
         for (const entry of self._guildCache.values()) map.set(entry.guild.id, entry.guild);
         return map;
       },
@@ -197,13 +218,13 @@ class DiscordRestClient {
 
   wrapGuild(data) {
     const self = this;
-    const memberState = { members: new Map(), fetchedAt: 0 };
+    const memberState = { members: new Collection(), fetchedAt: 0 };
     return {
       id: data.id,
       name: data.name,
       icon: data.icon || null,
       roles: {
-        cache: new Map((data.roles || []).map((role) => [role.id, { id: role.id, name: role.name }])),
+        cache: new Collection((data.roles || []).map((role) => [role.id, { id: role.id, name: role.name }])),
       },
       members: {
         get cache() {
@@ -246,7 +267,7 @@ class DiscordRestClient {
       displayName: row.nick || row.user?.global_name || row.user?.username || "",
       user: this.wrapUser(row.user, { dm: true }),
       roles: {
-        cache: new Map((row.roles || []).map((roleId) => [roleId, { id: roleId }])),
+        cache: new Collection((row.roles || []).map((roleId) => [roleId, { id: roleId }])),
       },
     };
   }
@@ -374,4 +395,4 @@ function createDiscordRestClient(options = {}) {
   return new DiscordRestClient(options);
 }
 
-module.exports = { createDiscordRestClient, DiscordRestClient, avatarUrl };
+module.exports = { createDiscordRestClient, DiscordRestClient, Collection, avatarUrl };
