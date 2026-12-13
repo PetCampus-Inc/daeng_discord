@@ -1,0 +1,31 @@
+name: jira-review-queue
+
+# Jira AI 리뷰 대기열 처리. 기존 서버 내부 크론은 1분 주기였지만 GitHub Actions의
+# 최소 주기는 5분이라 5분마다 20건까지 처리한다 (하루 288회, 공개 레포라 무료).
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: jira-review-queue
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Process pending Jira reviews
+        env:
+          CRON_TOKEN: ${{ secrets.ADMIN_CRON_TOKEN }}
+        run: |
+          if [ -z "$CRON_TOKEN" ]; then
+            echo "ADMIN_CRON_TOKEN secret is not set" >&2
+            exit 1
+          fi
+          curl -fsS --retry 2 --retry-delay 10 --max-time 120 \
+            -X POST "https://admin.knockdog.net/api/cron/jira-review" \
+            -H "x-cron-token: $CRON_TOKEN"

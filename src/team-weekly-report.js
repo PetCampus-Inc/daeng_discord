@@ -249,22 +249,33 @@ async function loadWeekCheckins(pool, weekStart) {
         ORDER BY name`
     ),
   ]);
+  // Only active members belong in the report. Check-ins written before a member
+  // was archived (or by a name that is no longer an active member) must not
+  // bring that person back into the weekly list.
+  const activeFirstName = new Map();
+  for (const row of membersResult.rows) {
+    const name = normalizedMemberName(row.name);
+    if (!name) continue;
+    activeFirstName.set(name.normalize("NFC"), name);
+  }
   const byUser = new Map();
-  for (const row of membersResult.rows) byUser.set(row.name, []);
+  for (const name of activeFirstName.values()) byUser.set(name, []);
   for (const row of result.rows) {
-    if (!normalizedMemberName(row.user_name) || String(row.user_name).trim() === "-") continue;
+    const rawName = normalizedMemberName(row.user_name);
+    if (!rawName || String(row.user_name).trim() === "-") continue;
+    const userName = activeFirstName.get(rawName.normalize("NFC"));
+    if (!userName) continue;
     const date =
       row.check_date instanceof Date
         ? row.check_date.toISOString().slice(0, 10)
         : String(row.check_date).slice(0, 10);
-    if (!byUser.has(row.user_name)) byUser.set(row.user_name, []);
     const doneItems = itemsFromStorage(row.done, row.link_url);
     const taskItems = itemsFromStorage(row.tasks, "");
     const hasCheckin =
       doneItems.length > 0 ||
       taskItems.length > 0 ||
       String(row.blockers || "").trim() !== "";
-    byUser.get(row.user_name).push({
+    byUser.get(userName).push({
       date,
       startTime: row.start_time || "",
       endTime: row.end_time || "",
@@ -578,6 +589,7 @@ module.exports = {
   mondayOfISO,
   currentWeekStartKST,
   previousWeekStarts,
+  loadWeekCheckins,
   ensureWeeklyReportsTable,
   buildWeeklyReportMarkdown,
   generateWeeklyReport,

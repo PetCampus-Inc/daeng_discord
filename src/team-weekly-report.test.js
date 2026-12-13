@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const {
   mondayOfISO,
   buildWeeklyReportMarkdown,
+  loadWeekCheckins,
   postReportToDiscordWebhook,
 } = require("./team-weekly-report");
 
@@ -110,6 +111,52 @@ test("weekly participation report excludes configured members from ratings", () 
   assert.doesNotMatch(content, /김현수 · ★/);
   assert.equal(memberSummaries[0].exempt, true);
   assert.equal(memberSummaries[0].rating, null);
+});
+
+test("weekly participation report drops archived members even when they have check-ins", async () => {
+  const checkinRows = [
+    {
+      user_name: "김현수",
+      check_date: "2026-12-07",
+      start_time: "09:00",
+      end_time: "18:00",
+      hours_text: "",
+      unavailable_text: "",
+      done: JSON.stringify([{ text: "KD3-900 배포", url: "" }]),
+      tasks: "",
+      blockers: "",
+      checked_in_at: "09:05",
+      link_url: "",
+    },
+    {
+      user_name: "이민욱",
+      check_date: "2026-12-08",
+      start_time: "10:00",
+      end_time: "17:00",
+      hours_text: "",
+      unavailable_text: "",
+      done: JSON.stringify([{ text: "남아 있던 체크인", url: "" }]),
+      tasks: "",
+      blockers: "",
+      checked_in_at: "10:02",
+      link_url: "",
+    },
+  ];
+  const pool = {
+    query: async (sql) => {
+      if (sql.includes("FROM checkins")) return { rows: checkinRows };
+      if (sql.includes("FROM team_members")) {
+        return { rows: [{ name: "김현수" }, { name: "강민제" }] };
+      }
+      return { rows: [] };
+    },
+  };
+
+  const data = await loadWeekCheckins(pool, "2026-12-07");
+  const names = data.users.map((user) => user.userName);
+
+  assert.deepEqual(names.sort(), ["강민제", "김현수"].sort());
+  assert.equal(data.users.find((user) => user.userName === "김현수").entries.length, 1);
 });
 
 test("Discord forum webhook creates a thread and continues chunks in it", async () => {

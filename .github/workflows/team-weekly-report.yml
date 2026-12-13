@@ -1,0 +1,30 @@
+name: team-weekly-report
+
+# 매주 일요일 10:00 KST (01:00 UTC) — 방금 끝난 월~금 참여 리포트
+on:
+  schedule:
+    - cron: "0 1 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: team-weekly-report
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger weekly participation report
+        env:
+          CRON_TOKEN: ${{ secrets.ADMIN_CRON_TOKEN }}
+        run: |
+          if [ -z "$CRON_TOKEN" ]; then
+            echo "ADMIN_CRON_TOKEN secret is not set" >&2
+            exit 1
+          fi
+          curl -fsS --retry 3 --retry-delay 10 --max-time 120 \
+            -X POST "https://admin.knockdog.net/api/cron/team-weekly" \
+            -H "x-cron-token: $CRON_TOKEN"

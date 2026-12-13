@@ -9,10 +9,13 @@ Cursor, etc.) working on this repo. Read it before making any change.
 sync 봇 + 모집 자동화의 모놀리식 저장소.
 
 * 라이브: <https://admin.knockdog.net>
-* 배포: Railway (`522da9d1-...` 프로젝트의 `daeng_discord` 서비스)
-* DB: Railway Postgres (`DATABASE_URL` env). 로컬 개발 시엔 `daeng_local` DB
-* 자동 배포는 **현재 꺼져 있음**. push 후 `railway up -y --ci` 로 사용자가
-  직접 띄움 (자세한 건 §6)
+* 배포: Vercel (서버리스, `api/index.js` → `server.js` 의 Express 앱)
+* DB: Neon Postgres (Singapore, `DATABASE_URL` env). 로컬 개발 시엔 `daeng_local` DB
+* 스케줄 작업: GitHub Actions (`.github/workflows/team-weekly-report.yml`,
+  `jira-review-queue.yml`, `subway-gap-alert.yml`) 가 `POST /api/cron/:job`
+  을 `x-cron-token` 헤더로 호출. Vercel Hobby 는 크론 1회/일이라 쓸 수 없음
+* Discord: 게이트웨이 없이 REST(`src/discord-rest.js`)로 스레드/메시지/DM 처리
+* push 하면 Vercel 이 자동 배포 (Railway 는 2026-12-13 종료)
 
 ## 2. 작업 방식 (중요 — 항상 지켜야 함)
 
@@ -40,9 +43,9 @@ sync 봇 + 모집 자동화의 모놀리식 저장소.
   (실행 안 함).
 * **단일 HTML 프론트** — `public/index.html` 한 파일에 inline CSS + JS 다
   들어있음 (≈3.5k 라인). 빌드 없음, 새로고침이 곧 배포.
-* **Discord.js + node-cron** — `index.js` 가 봇 엔트리지만 현재 봇 토큰
-  없으면 `dashboard-only mode` 로 떠서 정적/API 만 동작. 운영은 대부분
-  대시보드 중심.
+* **Discord.js + node-cron** — `index.js` 는 예전 게이트웨이 봇 엔트리지만
+  현재 배포는 `server.js` + `src/discord-rest.js` (REST). 게이트웨이가 필요한
+  작업(`check-report` 채팅 명령 등)은 Vercel 에서 돌지 않음.
 * **Playwright** — `scripts/hola/` 의 holaworld 자동 게시용. **devDep**
   으로만 있어서 prod 이미지엔 안 들어감.
 * **Jira API 클라이언트** — `src/jira-client.js`. 일부 엔드포인트가 이걸
@@ -53,8 +56,11 @@ sync 봇 + 모집 자동화의 모놀리식 저장소.
 ```
 .
 ├── server.js                # Express + Postgres 백엔드 (모놀리식)
-├── index.js                 # Discord 봇 엔트리 (대시보드만이면 안 떠도 됨)
+├── api/index.js             # Vercel 서버리스 엔트리 (server.js 앱을 그대로 호출)
+├── vercel.json              # 리라이트 + public/** 번들 포함
+├── index.js                 # (레거시) Discord 게이트웨이 봇 엔트리
 ├── public/index.html        # SPA-스럽지만 단일 HTML 프론트
+├── src/discord-rest.js      # REST 기반 Discord 클라이언트 (게이트웨이 대체)
 ├── src/jira-client.js       # Jira REST 래퍼
 ├── scripts/hola/            # holaworld.io 자동 모집 글 게시
 │   ├── login.js             # 1회성 OAuth 로그인 → state.json
@@ -93,16 +99,22 @@ DATABASE_URL="postgres://USER@localhost:5432/daeng_local" node server.js
 
 ## 6. 배포
 
-* GitHub → Railway 자동 배포 트리거가 **죽어 있음** (조직 GitHub App
-  연결이 끊긴 상태). API 로 `deploymentTriggerCreate` 시도해도
-  `Resource not accessible` 받음.
-* **임시 배포 방법**: `railway up -y --ci` 가 로컬 파일을 그대로 업로드
-  해서 빌드 + 배포 (≈1분).
-* Railway CLI 는 로그인 되어 있음 (`railway whoami` 로 확인 가능).
-  프로젝트 링크: `~/.railway/config.json` 에 저장.
-* 자동 배포 복구 절차: GitHub Org settings 에서 Railway App 권한 재부여 →
-  Railway 대시보드에서 서비스 Settings → Source 재연결. 코드 작업
-  아니라 사용자가 UI 에서 직접 해야 함.
+* GitHub `main` push → Vercel 자동 배포 (프로젝트 `daeng_discord`,
+  `api/index.js` 서버리스 함수 하나가 모든 경로를 처리).
+* `public/` 은 `vercel.json` 의 `includeFiles` 로 함수 번들에 들어가고
+  `express.static` 이 서빙한다.
+* 스키마는 여전히 `initDatabase()` 가 콜드 스타트마다 idempotent 하게 보장.
+* 환경변수는 Vercel Project Settings → Environment Variables 에 있다.
+  `DATABASE_URL` 은 Neon **pooler** 호스트(`...-pooler...`, `?sslmode=require`).
+* 정기 작업은 `.github/workflows/` 의 3개 워크플로가 `POST
+  https://admin.knockdog.net/api/cron/{team-weekly|jira-review|subway-gap}`
+  을 `x-cron-token: ${{ secrets.ADMIN_CRON_TOKEN }}` 로 호출한다. 서버 쪽
+  토큰은 env `CRON_TOKEN`. GitHub 저장소 secret `ADMIN_CRON_TOKEN` 과
+  같은 값이어야 한다.
+* 서버 안에서 크론을 돌리는 예전 방식은 `ENABLE_IN_PROCESS_CRON=true` 일
+  때만 켜진다 (상시 프로세스가 있는 호스트 전용).
+* `index.js` 게이트웨이 봇과 `check-report` 채팅 명령은 Vercel 배포에선
+  동작하지 않는다 (REST 로 대체 가능한 것만 유지).
 
 ## 7. 핵심 데이터 모델
 

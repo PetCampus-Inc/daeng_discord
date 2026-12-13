@@ -1,6 +1,7 @@
 const express = require("express");
+const crypto = require("crypto");
 const path = require("path");
-const { Client, GatewayIntentBits, Partials } = require("discord.js");
+const { createDiscordRestClient } = require("./src/discord-rest");
 const cron = require("node-cron");
 const { Pool, types: pgTypes } = require("pg");
 const { requireServiceAdmin } = require("./src/service-admin-auth");
@@ -26,7 +27,11 @@ app.use(express.json());
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
+  // Serverless: keep the pool small; every instance opens its own connections.
+  max: Number(process.env.PG_POOL_MAX || 5),
 });
+
+let initDatabasePromise = null;
 
 const jiraReviewAutomation = createJiraReviewAutomation({ pool });
 const subwayGapAlert = createSubwayGapAlert();
@@ -223,7 +228,7 @@ async function initDatabase() {
   }
 }
 
-initDatabase();
+initDatabasePromise = initDatabase();
 
 const todayKST = () => {
   const kst = new Date(Date.now() + 9 * 60 * 60 * 1000);
@@ -465,15 +470,7 @@ function validateConfig() {
   return missing;
 }
 
-const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.GuildMembers,
-    GatewayIntentBits.MessageContent,
-  ],
-  partials: [Partials.Channel],
-});
+const client = createDiscordRestClient({ token: BOT_TOKEN, guildId: GUILD_ID });
 
 function getWeekKey(offsetWeeks = 0) {
   const kst = new Date(Date.now() + 9 * 60 * 60 * 1000);
@@ -1477,28 +1474,50 @@ app.post("/api/checkin/week-hours", async (req, res) => {
 app.get("/api/checkin/week", async (req, res) => {
   const { weekStart, weekEnd, dates } = getWeekRange(req.query.weekStart);
   try {
-    const result = await pool.query(
-      `SELECT user_name, check_date, start_time, end_time, hours_text, unavailable_text, checked_in_at,
-              done, tasks, blockers, link_url,
-              (COALESCE(done,'') <> '' OR COALESCE(tasks,'') <> '' OR COALESCE(blockers,'') <> '') AS has_checkin
-       FROM checkins
-       WHERE check_date BETWEEN $1 AND $2
-       ORDER BY user_name, check_date`,
-      [weekStart, weekEnd]
-    );
+    const [result, membersResult] = await Promise.all([
+      pool.query(
+        `SELECT user_name, check_date, start_time, end_time, hours_text, unavailable_text, checked_in_at,
+                done, tasks, blockers, link_url,
+                (COALESCE(done,'') <> '' OR COALESCE(tasks,'') <> '' OR COALESCE(blockers,'') <> '') AS has_checkin
+         FROM checkins
+         WHERE check_date BETWEEN $1 AND $2
+         ORDER BY user_name, check_date`,
+        [weekStart, weekEnd]
+      ),
+      pool.query(
+        `SELECT name
+           FROM team_members
+          WHERE archived = FALSE
+            AND TRIM(name) <> ''
+            AND TRIM(name) <> '-'
+          ORDER BY name`
+      ),
+    ]);
+    // Only active members are shown on the board. A departed member's older
+    // check-ins must not put them back on the list.
+    const activeMembers = new Map();
+    for (const row of membersResult.rows) {
+      const name = String(row.name || "").replace(/^👑\s*/, "").trim();
+      if (!name) continue;
+      activeMembers.set(name.normalize("NFC"), name);
+    }
     const byUser = new Map();
     for (const row of result.rows) {
+      const rawName = String(row.user_name || "").replace(/^👑\s*/, "").trim();
+      if (!rawName || rawName === "-") continue;
+      const userName = activeMembers.get(rawName.normalize("NFC"));
+      if (!userName) continue;
       const dateStr =
         row.check_date instanceof Date
           ? row.check_date.toISOString().slice(0, 10)
           : String(row.check_date).slice(0, 10);
-      if (!byUser.has(row.user_name)) byUser.set(row.user_name, []);
+      if (!byUser.has(userName)) byUser.set(userName, []);
       const isLate =
         row.has_checkin &&
         isLateCheckin(row.start_time, row.checked_in_at);
       const doneRows = itemsFromStorage(row.done, row.link_url);
       const tasksRows = itemsFromStorage(row.tasks, "");
-      byUser.get(row.user_name).push({
+      byUser.get(userName).push({
         date: dateStr,
         startTime: row.start_time,
         endTime: row.end_time,
@@ -1656,16 +1675,64 @@ app.get("/api/sync-data", async (req, res) => {
   }
 });
 
-app.get("/api/status", (req, res) => {
-  res.json({
-    botConnected: client.isReady(),
-    botUser: client.user ? client.user.tag : null,
-    guilds: client.guilds.cache.size,
-  });
+app.get("/api/status", async (req, res) => {
+  res.json(await client.getStatus());
 });
 
 app.post("/webhooks/jira/ai-review", (req, res) => jiraReviewAutomation.webhook(req, res));
 app.get("/api/jira-review/health", (req, res) => jiraReviewAutomation.health(req, res));
+
+// Scheduled jobs are triggered by GitHub Actions (.github/workflows) because
+// Vercel Hobby allows only one cron run per day. Each trigger is authenticated
+// with the CRON_TOKEN secret.
+function hasValidCronToken(req) {
+  const expected = String(process.env.CRON_TOKEN || "");
+  if (!expected) return false;
+  const supplied = String(req.get("x-cron-token") || "");
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+app.post("/api/cron/:job", async (req, res) => {
+  if (!process.env.CRON_TOKEN) {
+    return res.status(503).json({ error: "CRON_TOKEN이 설정되지 않았습니다." });
+  }
+  if (!hasValidCronToken(req)) {
+    return res.status(401).json({ error: "unauthorized" });
+  }
+  const job = String(req.params.job || "");
+  try {
+    if (job === "team-weekly") {
+      const webhookUrl = process.env.TEAM_WEEKLY_WEBHOOK_URL || "";
+      if (!webhookUrl) {
+        return res.json({ skipped: true, reason: "TEAM_WEEKLY_WEBHOOK_URL not set" });
+      }
+      const weekStart = currentWeekStartKST();
+      const result = await generateSaveAndPostWeeklyReport(pool, weekStart, webhookUrl);
+      return res.json({ ok: true, job, weekStart: result.weekStart, messages: result.messageIds.length });
+    }
+    if (job === "jira-review") {
+      const processed = await jiraReviewAutomation.processPending(20);
+      return res.json({ ok: true, job, processed });
+    }
+    if (job === "subway-gap") {
+      const result = await subwayGapAlert.run();
+      return res.json({ ok: true, job, sent: result?.sent?.length ?? 0 });
+    }
+    if (job === "core-sync-report") {
+      const report = await generateReport();
+      if (!report) return res.json({ skipped: true, job, reason: "report not generated" });
+      const channel = await client.channels.fetch(REPORT_CHANNEL_ID);
+      await channel.send(report);
+      return res.json({ ok: true, job });
+    }
+    return res.status(404).json({ error: "unknown job" });
+  } catch (err) {
+    console.error(`Cron job ${job} error:`, err.message);
+    return res.status(500).json({ error: err.message });
+  }
+});
 
 // Memo API endpoints
 app.get("/api/memos", async (req, res) => {
@@ -2759,19 +2826,13 @@ app.delete("/api/ideas/:id", async (req, res) => {
   }
 });
 
-client.once("ready", () => {
-  console.log(`Core Sync Bot online as ${client.user.tag}`);
-});
+// Scheduled jobs (core-sync report, team weekly report, Jira review queue,
+// subway gap alert) now run from .github/workflows/. Vercel has no long-lived
+// process, so keep them off by default; set ENABLE_IN_PROCESS_CRON=true only
+// on a host that stays up.
+const ENABLE_IN_PROCESS_CRON = process.env.ENABLE_IN_PROCESS_CRON === "true";
 
-client.on("messageCreate", async (message) => {
-  if (message.author.bot) return;
-
-  if (message.content === "check-report") {
-    const report = await generateReport();
-    if (report) message.channel.send(report);
-  }
-});
-
+if (ENABLE_IN_PROCESS_CRON) {
 cron.schedule(
   "0 11 * * 0",
   async () => {
@@ -2827,6 +2888,7 @@ cron.schedule(
   },
   { timezone: "Asia/Seoul", noOverlap: true }
 );
+}
 
 function startDashboardServer(port) {
   return app.listen(port, "0.0.0.0", () => {
@@ -2834,15 +2896,21 @@ function startDashboardServer(port) {
   });
 }
 
-startDashboardServer(PORT);
-if (String(PORT) !== String(LEGACY_PORT)) {
-  startDashboardServer(LEGACY_PORT);
+// Only bind a port when this file is the process entry (local/self-hosted).
+// On Vercel the exported app is called by api/index.js instead.
+if (require.main === module) {
+  startDashboardServer(PORT);
+  if (String(PORT) !== String(LEGACY_PORT)) {
+    startDashboardServer(LEGACY_PORT);
+  }
+
+  if (BOT_TOKEN) {
+    client.init().catch((err) => {
+      console.error("Discord REST init failed:", err.message);
+    });
+  } else {
+    console.log("BOT_TOKEN not set - Discord features disabled");
+  }
 }
 
-if (BOT_TOKEN) {
-  client.login(BOT_TOKEN).catch((err) => {
-    console.error("Discord bot login failed:", err.message);
-  });
-} else {
-  console.log("BOT_TOKEN not set - running in dashboard-only mode");
-}
+module.exports = { app, pool, client, initDatabase, dbReady: initDatabasePromise };
