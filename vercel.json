@@ -12,5 +12,8 @@
       "maxDuration": 60,
       "includeFiles": "public/**"
     }
-  }
+  },
+  "regions": [
+    "icn1"
+  ]
 }
