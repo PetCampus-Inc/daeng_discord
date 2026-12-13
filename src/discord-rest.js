@@ -244,7 +244,7 @@ class DiscordRestClient {
   }
 
   async fetchAllMembers(guildId) {
-    const members = new Map();
+    const members = new Collection();
     let after = null;
     for (let page = 0; page < 10; page += 1) {
       const query = `?limit=1000${after ? `&after=${after}` : ""}`;
