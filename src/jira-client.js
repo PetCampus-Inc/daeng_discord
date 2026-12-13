@@ -1,4 +1,16 @@
-const { Version3Client } = require('jira.js');
+// jira.js ships an ESM-only `mime` dependency, so requiring it at module load
+// crashes any CommonJS host that cannot require() ESM (Vercel's Node runtime).
+// Load it on first use instead; the dashboard keeps working without Jira.
+let Version3Client = null;
+function loadVersion3Client() {
+  if (Version3Client) return Version3Client;
+  try {
+    ({ Version3Client } = require('jira.js'));
+  } catch (err) {
+    throw new Error(`jira.js is not loadable in this runtime: ${err.message}`);
+  }
+  return Version3Client;
+}
 
 let connectionSettings = null;
 let tokenExpiresAt = 0;
@@ -64,7 +76,7 @@ async function getJiraClient() {
     console.log('CloudId fetch failed, using direct host:', hostName);
   }
 
-  const client = new Version3Client({
+  const client = new (loadVersion3Client())({
     host: apiHost,
     authentication: {
       oauth2: { accessToken },
