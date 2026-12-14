@@ -10,6 +10,7 @@
 const { chromium } = require("playwright");
 const path = require("path");
 const fs = require("fs");
+const { listProfileProjects } = require("./list-posts");
 
 const STATE_PATH = path.join(__dirname, "state.json");
 const CONFIG_REL = process.env.INFLEARN_CONFIG || "./config.js";
@@ -27,10 +28,15 @@ const skipDuplicateDelete = process.env.INFLEARN_SKIP_DUPLICATE_DELETE === "1";
 const keepLatestDuplicate = process.env.INFLEARN_KEEP_LATEST_DUPLICATE === "1";
 const cleanupOnly = process.env.INFLEARN_CLEANUP_ONLY === "1";
 const deleteAllKnockdog = process.env.INFLEARN_DELETE_ALL_KNOCKDOG === "1";
+const debugDetailUrl = process.env.INFLEARN_DEBUG_DETAIL || "";
 const cleanupUrls = String(process.env.INFLEARN_CLEANUP_URLS || "")
   .split(",")
   .map((value) => value.trim())
   .filter((value) => /^https:\/\/www\.inflearn\.com\/projects\/\d+(?:\/|$)/.test(value));
+// 이 계정으로 올린 모집글은 제목이 버전마다 바뀌므로, 같은 공고로 보는 제목 키워드로 묶는다.
+const KNOCKDOG_TITLE_KEYWORDS = ["반려견 유치원 플랫폼", "반려견 유치원"];
+// 목록 API를 몇 일 전까지 훑을지(모집 주기보다 넉넉하게).
+const LIST_SINCE_DAYS = Number(process.env.INFLEARN_LIST_SINCE_DAYS || 400);
 const UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -109,7 +115,7 @@ async function expandProfilePosts(page) {
 
 async function findProjectLinks(page) {
   const targetTitle = normalizeText(config.title);
-  const candidates = await page.evaluate(({ title, includeAll }) => {
+  const anchors = await page.evaluate(({ title, includeAll }) => {
     const normalize = (text) => String(text || "").normalize("NFC").replace(/\s+/g, " ").trim();
     const candidates = [];
     for (const anchor of document.querySelectorAll("a[href*='/projects/']")) {
@@ -120,16 +126,37 @@ async function findProjectLinks(page) {
     return Array.from(new Map(candidates.map((item) => [item.href, item])).values());
   }, { title: targetTitle, includeAll: deleteAllKnockdog });
 
+  const candidates = anchors.map((item) => ({ ...item, trusted: deleteAllKnockdog }));
+
   if (deleteAllKnockdog) {
     const response = await fetch(PROFILE_URL, { headers: { "User-Agent": UA } });
     if (!response.ok) throw new Error(`Inflearn 공개 프로필 조회 실패 (${response.status})`);
     const html = await response.text();
     const publicLinks = html.match(/https:\/\/www\.inflearn\.com\/projects\/\d+\/[^"'<>\\\s]+/g) || [];
-    for (const href of publicLinks) candidates.push({ href, title: "" });
+    for (const href of publicLinks) candidates.push({ href, title: "", trusted: true });
     console.log(`→ 공개 프로필 HTML에서 프로젝트 링크 ${new Set(publicLinks).size}개 확인`);
   }
 
-  for (const href of cleanupUrls) candidates.push({ href, title: "" });
+  // 프로필 화면은 로그인 상태에서도 글 목록을 그리지 않으므로,
+  // 커뮤니티 목록이 쓰는 공개 API로 이 계정의 글을 직접 모은다.
+  try {
+    const own = await listProfileProjects({ profileUrl: PROFILE_URL, sinceDays: LIST_SINCE_DAYS });
+    console.log(`→ 인프런 목록 API에서 본인 글 ${own.length}개 확인`);
+    for (const post of own) {
+      const isKnockdog = KNOCKDOG_TITLE_KEYWORDS.some((keyword) => normalizeText(post.title).includes(keyword));
+      candidates.push({
+        href: post.href,
+        title: normalizeText(post.title),
+        createdAt: post.createdAt,
+        status: post.status,
+        trusted: deleteAllKnockdog || isKnockdog,
+      });
+    }
+  } catch (e) {
+    console.warn(`→ 인프런 목록 API 조회 실패, 프로필 화면 기준으로 계속: ${e.message}`);
+  }
+
+  for (const href of cleanupUrls) candidates.push({ href, title: "", trusted: true });
   if (cleanupUrls.length) {
     console.log(`→ 수동 지정 프로젝트 링크 ${cleanupUrls.length}개 확인`);
   }
@@ -137,14 +164,69 @@ async function findProjectLinks(page) {
   return Array.from(new Map(candidates.map((item) => [item.href, item])).values());
 }
 
-async function deleteProjectFromDetail(page, projectUrl, index, dryRunMode = false) {
+// 삭제 버튼은 현재 인프런 상세 페이지의 여러 가지 모습(직접 노출 / 더보기 메뉴 안)을
+// 모두 시도해 찾는다. 찾으면 그 요소를 data-pickle-delete로 표시해 돌려준다.
+async function findDeleteControl(page) {
+  const search = async () =>
+    page.evaluate(() => {
+      const clean = (text) => String(text || "").replace(/\s+/g, " ").trim();
+      const scored = [];
+      for (const el of document.querySelectorAll("button, a, [role='button'], [role='menuitem'], li")) {
+        const text = clean(el.innerText || el.getAttribute("aria-label") || "");
+        if (text !== "삭제" && text !== "삭제하기" && text !== "글 삭제") continue;
+        const chain = [];
+        let node = el;
+        for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+          chain.push(String(node.className || "") + " " + node.tagName);
+        }
+        const context = chain.join(" ");
+        let score = 0;
+        if (/post|article|detail|board|content/i.test(context)) score += 3;
+        if (/comment|reply|답변|댓글/i.test(context)) score -= 6;
+        if (el.tagName === "BUTTON") score += 2;
+        scored.push({ el, score, text });
+      }
+      scored.sort((a, b) => b.score - a.score);
+      const best = scored[0];
+      if (!best || best.score < 0) return null;
+      best.el.setAttribute("data-pickle-delete", "1");
+      return best.el.outerHTML.slice(0, 200);
+    });
+
+  let found = await search().catch(() => null);
+  if (found) return page.locator("[data-pickle-delete='1']").first();
+
+  // 더보기(⋯) 메뉴 안에 숨어 있는 경우
+  const moreButtons = page
+    .locator("button, [role='button']")
+    .filter({ hasText: /더보기|메뉴/ })
+    .or(page.locator("button[aria-label*='more' i], button[aria-label*='더보기'], button[class*='more'], button[class*='menu']"));
+  const moreCount = await moreButtons.count().catch(() => 0);
+  for (let i = 0; i < Math.min(moreCount, 6); i++) {
+    const button = moreButtons.nth(i);
+    if (!(await button.isVisible().catch(() => false))) continue;
+    await button.click({ force: true }).catch(() => {});
+    await page.waitForTimeout(800);
+    found = await search().catch(() => null);
+    if (found) return page.locator("[data-pickle-delete='1']").first();
+    await page.keyboard.press("Escape").catch(() => {});
+    await page.waitForTimeout(300);
+  }
+
+  const fallback = page.locator("button.post__remove-btn, button.e-remove").first();
+  if ((await fallback.count().catch(() => 0)) > 0) return fallback;
+  return null;
+}
+
+async function deleteProjectFromDetail(page, candidate, index, dryRunMode = false) {
+  const projectUrl = candidate.href;
   console.log(`→ 인프런 중복 글 #${index} 상세 확인: ${projectUrl}`);
   await page.goto(projectUrl, { waitUntil: "domcontentloaded", timeout: 45000 });
-  await page.waitForTimeout(2500);
+  await page.waitForTimeout(2000);
 
   const bodyText = normalizeText(await page.locator("body").innerText({ timeout: 10000 }).catch(() => ""));
-  const manuallySelected = cleanupUrls.includes(projectUrl);
-  if (!deleteAllKnockdog && !manuallySelected && !bodyText.includes(normalizeText(config.title))) {
+  const titleConfirmed = bodyText.includes(normalizeText(config.title));
+  if (!candidate.trusted && !titleConfirmed) {
     console.warn("  제목이 상세 페이지에서 다시 확인되지 않아 삭제를 건너뜁니다.");
     return false;
   }
@@ -153,12 +235,10 @@ async function deleteProjectFromDetail(page, projectUrl, index, dryRunMode = fal
     return false;
   }
 
-  const deleteButton = page
-    .locator("button.post__remove-btn, button.e-remove")
-    .or(page.getByRole("button", { name: /^삭제$/ }))
-    .first();
-  if ((await deleteButton.count().catch(() => 0)) < 1) {
+  const deleteButton = await findDeleteControl(page);
+  if (!deleteButton) {
     console.warn("  삭제 버튼을 찾지 못해 건너뜁니다.");
+    if (index === 1) await page.screenshot({ path: `${ART_DIR}/delete-button-missing.png`, fullPage: true });
     return false;
   }
 
@@ -167,21 +247,28 @@ async function deleteProjectFromDetail(page, projectUrl, index, dryRunMode = fal
     return true;
   }
 
+  if (index === 1) await page.screenshot({ path: `${ART_DIR}/before-delete.png`, fullPage: true });
+
   await clickConfirming(page, async () => {
     await deleteButton.click({ force: true }).catch(async () => {
       await deleteButton.evaluate((button) => button.click());
     });
   });
 
-  const confirmButton = page.locator("button.e-confirm").or(page.getByRole("button", { name: /^확인$/ })).last();
+  const confirmButton = page
+    .locator("button.e-confirm")
+    .or(page.getByRole("button", { name: /^(확인|삭제|삭제하기)$/ }))
+    .last();
   await confirmButton.waitFor({ state: "visible", timeout: 5000 });
   await clickConfirming(page, async () => {
     await confirmButton.click();
   });
 
   await page.waitForTimeout(2500);
-  console.log("  삭제 요청 완료");
-  return true;
+  const afterText = normalizeText(await page.locator("body").innerText({ timeout: 10000 }).catch(() => ""));
+  const gone = !afterText.includes("home.knockdog.net/careers") || /Page Not Found|404/.test(afterText);
+  console.log(gone ? "  삭제 확인" : "  삭제 요청 완료(반영 여부는 다음 실행에서 재확인)");
+  return gone;
 }
 
 async function deleteDuplicateProjects(page) {
@@ -217,7 +304,7 @@ async function deleteDuplicateProjects(page) {
     for (let i = 0; i < targets.length; i++) {
       console.log(`  DRY RUN 삭제 대상: ${targets[i].href}`);
       try {
-        if (await deleteProjectFromDetail(page, targets[i].href, i + 1, true)) verified++;
+        if (await deleteProjectFromDetail(page, targets[i], i + 1, true)) verified++;
       } catch (e) {
         console.warn(`  DRY RUN 상세 확인 실패, 계속 진행: ${e.message}`);
       }
@@ -227,14 +314,55 @@ async function deleteDuplicateProjects(page) {
   }
 
   let deleted = 0;
+  const failed = [];
   for (let i = 0; i < targets.length; i++) {
     try {
-      if (await deleteProjectFromDetail(page, targets[i].href, i + 1)) deleted++;
+      if (await deleteProjectFromDetail(page, targets[i], i + 1)) deleted++;
+      else failed.push(targets[i].href);
     } catch (e) {
+      failed.push(targets[i].href);
       console.warn(`  인프런 중복 글 #${i + 1} 삭제 실패, 새 글 등록은 계속 진행: ${e.message}`);
     }
   }
   console.log(`→ 인프런 중복 글 삭제 완료: ${deleted}/${targets.length}`);
+  if (failed.length) {
+    console.log("→ 삭제되지 않은 글:");
+    for (const href of failed) console.log(`   ${href}`);
+  }
+}
+
+async function inspectDetailPage(page, url) {
+  console.log(`→ 상세 페이지 구조 조사: ${url}`);
+  await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
+  await page.waitForTimeout(3500);
+  await page.screenshot({ path: `${ART_DIR}/debug-detail.png`, fullPage: true });
+  const info = await page.evaluate(() => {
+    const describe = (el) => ({
+      tag: el.tagName,
+      text: (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 60),
+      cls: String(el.className || "").slice(0, 160),
+      html: el.outerHTML.slice(0, 400),
+    });
+    const all = [];
+    const matched = [];
+    document.querySelectorAll("button, a, [role='button'], [role='menuitem'], [role='menu']").forEach((el) => {
+      const item = describe(el);
+      all.push(item);
+      if (/삭제|수정|더보기|메뉴|관리|신고|edit|delete|more/i.test(item.text)) matched.push(item);
+    });
+    return {
+      url: location.href,
+      docTitle: document.title,
+      loggedInHint: /로그아웃|마이페이지|프로필/.test(document.body.innerText || ""),
+      matched,
+      allCount: all.length,
+      all: all.slice(0, 60),
+      bodyText: (document.body.innerText || "").slice(0, 1200),
+    };
+  });
+  console.log(JSON.stringify(info, null, 1));
+  fs.writeFileSync(`${ART_DIR}/debug-detail.html`, await page.content());
+  console.log(`스크린샷: ${ART_DIR}/debug-detail.png · HTML: ${ART_DIR}/debug-detail.html`);
 }
 
 (async () => {
@@ -263,6 +391,11 @@ async function deleteDuplicateProjects(page) {
   });
 
   try {
+    if (debugDetailUrl) {
+      await inspectDetailPage(page, debugDetailUrl);
+      await browser.close();
+      return;
+    }
     await deleteDuplicateProjects(page);
   } catch (e) {
     console.warn(`→ 인프런 중복 글 삭제 단계 실패, 새 글 등록은 계속 진행: ${e.message}`);
